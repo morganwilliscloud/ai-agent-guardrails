@@ -100,8 +100,11 @@ class ProductionAgentGuardrailsStack(Stack):
 
         # ── Tool Lambdas ─────────────────────────────────────────────────────
 
+        tool_checks = lambda_.LayerVersion(self, "CustomerServiceChecks",
+            code=lambda_.Code.from_asset(os.path.join(_tools, "shared")),
+            compatible_runtimes=[lambda_.Runtime.PYTHON_3_12])
         _ld = dict(runtime=lambda_.Runtime.PYTHON_3_12, handler="lambda_function.lambda_handler",
-                    timeout=Duration.seconds(30), memory_size=128)
+                    timeout=Duration.seconds(30), memory_size=128, layers=[tool_checks])
 
         self.order_lookup_fn = lambda_.Function(self, "OrderLookup", function_name="order-lookup-tool",
             code=lambda_.Code.from_asset(os.path.join(_tools, "order-lookup")),
@@ -118,7 +121,7 @@ class ProductionAgentGuardrailsStack(Stack):
             environment={"BUCKET_NAME": self.return_labels_bucket.bucket_name,
                          "ORDERS_TABLE_NAME": self.orders_table.table_name}, **_ld)
         self.return_labels_bucket.grant_read_write(self.return_label_fn)
-        self.orders_table.grant_read_data(self.return_label_fn)
+        self.orders_table.grant(self.return_label_fn, "dynamodb:GetItem", "dynamodb:UpdateItem")
 
         self.policy_lookup_fn = lambda_.Function(self, "PolicyLookup", function_name="company-policy-lookup",
             code=lambda_.Code.from_asset(os.path.join(_tools, "company-policy-lookup")),
