@@ -4,7 +4,9 @@ Uses IAM auth (boto3 SDK) to invoke the runtime.
 Forwards the Cognito JWT in the payload so the agent code can
 pass it to the AgentCore Gateway for interceptor + Cedar evaluation.
 """
+import hashlib
 import json
+import uuid
 import logging
 import os
 
@@ -36,50 +38,49 @@ def _get_client():
     return _client
 
 
+def _response(status, body):
+    return {"statusCode": status, "headers": CORS_HEADERS, "body": json.dumps(body)}
+
+
 def lambda_handler(event, context):
-    logger.info("Event keys: %s", list(event.keys()))
-
+    # Only API Gateway's verified authorizer claims establish the caller. Never
+    # take a subject or customer ID from the message or client session header.
+    claims = ((event.get("requestContext") or {}).get("authorizer") or {}).get("claims") or {}
+    if not isinstance(claims, dict) or any(
+        not isinstance(claims.get(key), str) or not claims[key].strip()
+        for key in ("iss", "sub", "custom:customer_id")
+    ):
+        return _response(401, {"error": "Authentication is required."})
+    headers = {key.lower(): value for key, value in (event.get("headers") or {}).items()}
+    auth_header = headers.get("authorization", "")
+    if not isinstance(auth_header, str) or not auth_header.lower().startswith("bearer ") or not auth_header[7:].strip():
+        return _response(401, {"error": "Authentication is required."})
     try:
-        body = json.loads(event.get("body", "{}"))
-        message = body.get("message", body.get("prompt", ""))
-        session_id = (
-            event.get("headers", {}).get("x-amzn-bedrock-agentcore-runtime-session-id")
-            or event.get("headers", {}).get("X-Amzn-Bedrock-AgentCore-Runtime-Session-Id")
-            or "default"
-        )
-
-        # Get the Cognito JWT to forward to the agent via payload
-        auth_header = event.get("headers", {}).get("Authorization", "")
-        if not auth_header:
-            auth_header = event.get("headers", {}).get("authorization", "")
-
-        # Pass the JWT inside the payload so the agent code can use it
-        payload = {"prompt": message}
-        if auth_header:
-            payload["_bearer_token"] = auth_header
-
-        client = _get_client()
-        response = client.invoke_agent_runtime(
+        body = json.loads(event.get("body") or "{}")
+        if not isinstance(body, dict):
+            raise ValueError
+        message = body.get("message", body.get("prompt"))
+        if not isinstance(message, str) or not message.strip() or len(message) > 8000:
+            raise ValueError
+        conversation = str(uuid.UUID(headers.get("x-amzn-bedrock-agentcore-runtime-session-id", "")))
+    except (ValueError, TypeError, AttributeError):
+        return _response(400, {"error": "Provide a message of 1-8000 characters and a UUID conversation ID."})
+    namespace = json.dumps([claims["iss"], claims["sub"], claims["custom:customer_id"], conversation])
+    session_id = "customer-" + hashlib.sha256(namespace.encode()).hexdigest()
+    try:
+        result = _get_client().invoke_agent_runtime(
             agentRuntimeArn=RUNTIME_ARN,
             qualifier="DEFAULT",
-            payload=json.dumps(payload),
+            payload=json.dumps({"prompt": message, "_bearer_token": auth_header}),
             runtimeSessionId=session_id,
         )
-
-        response_body = response["response"].read().decode("utf-8")
-        result = json.loads(response_body)
-        agent_response = result.get("response", response_body)
-
-        return {
-            "statusCode": 200,
-            "headers": CORS_HEADERS,
-            "body": json.dumps({"response": agent_response}),
-        }
-
-    except Exception as e:
-        logger.error("Error: %s", e, exc_info=True)
-        return {
-            "statusCode": 500,
-            "headers": CORS_HEADERS,
-            "body": json.dumps({"error": str(e)}),
-        }
+        stream = result["response"]
+        try:
+            response_body = stream.read().decode("utf-8")
+        finally:
+            stream.close()
+        agent_response = json.loads(response_body).get("response", response_body)
+        return _response(200, {"response": agent_response})
+    except Exception as exc:
+        logger.error("Runtime invocation failed: %s", type(exc).__name__)
+        return _response(500, {"error": "The agent could not complete this request. Please try again."})

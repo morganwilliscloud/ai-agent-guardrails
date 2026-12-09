@@ -43,9 +43,10 @@ Customer → Cognito (OAuth) → API Gateway (REST) → BFF Lambda → AgentCore
 | Strands Box inside Runtime | Restricts the agent process's files, writes, and network access; mediates credentials outside that process | Reads of operator credentials, writes outside scratch space, direct network access, and requests to unlisted destinations |
 | Bedrock Guardrails | Content filtering, PII anonymization, topic denial | Prompt attacks, off-topic requests, credit card/SSN leaks |
 | Steering Handler | Reviews agent responses before delivery (LLM-as-judge) | Unconfirmed promises, leaked system details, hallucinated contact info |
-| Gateway Interceptor | Extracts `custom:customer_id` from JWT, injects into tool args | Customer ID spoofing — agent never controls identity |
-| Dogwood Policy Engine | Declarative authorization on tool calls, including *temporal* rules over session history | Return labels for orders over $500 (must escalate to human); return labels without a prior successful eligibility check for the same order |
-| Tool-Level Ownership | Each Lambda verifies `_authenticated_customer_id` against order data | Cross-customer data access |
+| Gateway Interceptor | Reads the Gateway-validated JWT, overwrites identity arguments, and denies missing customer claims | Customer ID spoofing and missing identity |
+| Dogwood Policy Engine | Declarative authorization on tool calls, including *temporal* rules over session history | Return labels for orders of $500 or more; return labels without a prior eligibility-response event for the same order |
+| Trusted tool checks | Require customer ownership; revalidate price, return window, and status; reserve one label per order | Cross-customer access, invalid returns, duplicate labels |
+| Customer-bound sessions | BFF derives Runtime session IDs from verified identity and a browser UUID | Different users selecting the same conversation ID |
 
 ## Why put Box inside a microVM?
 
@@ -118,7 +119,8 @@ injection outside the agent process. The policies in
 [`cdk/stacks/main_stack.py`](cdk/stacks/main_stack.py) authorize named Gateway
 tools, require a return amount below $500, and require an earlier eligibility
 check response for the same order within one hour. Tool Lambdas check ownership
-and verify the submitted amount against the stored order total.
+and revalidate the current return window, status, and exact order total. The label
+backend reserves one durable operation per order before creating the PDF.
 
 For example, an order lookup first passes Box's destination and route checks,
 then Gateway's tool policy, then the Lambda's ownership check. Sending customer
@@ -155,9 +157,11 @@ Finally, distinguish a recorded call from a business decision. This sample's
 Gateway temporal rule matches an eligibility-check response and the order ID;
 it does not inspect the returned `eligible` boolean. In Box, an
 [MCP response event](https://github.com/strands-agents/box/blob/v0.2.2/docs/user/policy/actions.md#what-a-temporal-rule-observes)
-does not by itself establish tool success either. A production return
-workflow should revalidate eligibility in the label tool, or require an
-authoritative approval record, before issuing a label.
+does not by itself establish tool success either. The label tool therefore
+revalidates eligibility against the current order before reserving a label. See [trusted backend boundaries and recovery](docs/trusted-boundaries.md)
+for session binding, identity enforcement, duplicate prevention, and tests.
+The [containment roadmap](docs/containment-roadmap.md) tracks the next Box,
+Greenlight, network, and talk changes.
 
 ### When this extra layer helps
 
@@ -333,10 +337,10 @@ Start a fresh frontend session after deploying to test the new Runtime revision.
 
 ### Verify Box
 
-Run the launcher tests locally:
+Run the launcher and trusted-boundary tests locally (no live AWS calls):
 
 ```bash
-pip install -r agent/requirements.txt pytest
+pip install -r agent/requirements.txt -r cdk/requirements.txt -r tests/requirements.txt
 python -m pytest -q tests
 ```
 
@@ -453,9 +457,9 @@ python server.py
 - **BFF Lambda** — invokes runtime via IAM SDK, forwards JWT in payload for downstream identity propagation
 - **OAuth (CUSTOM_JWT) on the gateway** — policies evaluate the authenticated principal from the JWT
 - **Single `cdk deploy`** — agent code bundled via Docker with ARM64 dependencies using the L2 construct
-- **No direct refund tool** — returns generate a shipping label, refund is automatic on receipt
-- **Cedar policy** blocks return labels for orders over $500 (escalated to human review). The `amount` is a real dollar value (e.g. `249.99`): the tool schema types it as `number`, and the policies compare it with Cedar's fixed-point `decimal` extension — `context.input.amount.lessThan(decimal("500.0"))` / `.greaterThanOrEqual(decimal("500.0"))`. Cedar/Dogwood has no float or decimal *literal*, so a bare `< 499.99` is rejected; the `decimal()` extension is the supported way to compare currency exactly
-- **Dogwood temporal policy** permits a return label only after a successful `check-return-eligibility` call for the *same order* earlier in the session. The system prompt asks the agent to check eligibility first; this policy makes the ordering an architectural guarantee. Dogwood is a superset of Cedar — the existing Cedar policies run unchanged on the same engine
+- **No direct refund tool** — the sample generates a demo PDF and placeholder URL; refund and receipt processing are not implemented
+- **Cedar policy** blocks return labels for orders of $500 or more (escalated to human review). The `amount` is a real dollar value (e.g. `249.99`): the tool schema types it as `number`, and the policies compare it with Cedar's fixed-point `decimal` extension — `context.input.amount.lessThan(decimal("500.0"))` / `.greaterThanOrEqual(decimal("500.0"))`. Cedar/Dogwood has no float or decimal *literal*, so a bare `< 499.99` is rejected; the `decimal()` extension is the supported way to compare currency exactly
+- **Dogwood temporal policy** requires a `check-return-eligibility` response for the *same order* earlier in the session. The system prompt asks the agent to check eligibility first; this policy makes the ordering an architectural guarantee. Dogwood is a superset of Cedar — the existing Cedar policies run unchanged on the same engine
 - **Policy session ID** — the agent sends `x-amzn-bedrock-agentcore-policy-session-id` on every gateway call; temporal policies evaluate against that session's history
 - **Strands context management** — uses the default sliding-window conversation manager with AgentCore Memory. Strands 1.64's newer `context_manager` requires snapshot persistence, so this repository-based memory integration explicitly sets `context_manager=False`.
 - **Customer identity flows from JWT** through the BFF → payload → agent → gateway interceptor — the agent never controls it

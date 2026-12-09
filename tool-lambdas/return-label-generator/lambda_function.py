@@ -1,91 +1,120 @@
-"""
-Return Label Generator — generates a return shipping label after verifying
-order ownership and amount. The refund is processed automatically when the
-item is received back.
-
-Security:
-- _authenticated_customer_id injected by the gateway interceptor from JWT
-- amount verified against the actual order total (agent can't inflate)
-- order ownership verified against customer_id
-"""
-import json
+"""Validate and reserve one return-label operation per order before writing to S3."""
 import os
+import tempfile
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
 import boto3
+from boto3.dynamodb.conditions import Attr
 from fpdf import FPDF
+
+from customer_service import (
+    RequestError, customer_identity, order_identifier, owned_order, money,
+    return_eligibility, response, failure,
+)
 
 s3 = boto3.client("s3")
 dynamodb = boto3.resource("dynamodb")
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "robot-vacuum-return-labels")
-ORDERS_TABLE_NAME = os.environ.get("ORDERS_TABLE_NAME", "Orders")
-orders_table = dynamodb.Table(ORDERS_TABLE_NAME)
+orders_table = dynamodb.Table(os.environ.get("ORDERS_TABLE_NAME", "Orders"))
+
+
+def label_result(order_id, operation):
+    amount = money(operation["amount"])
+    return response(200, {
+        "orderId": str(order_id),
+        "return_label_url": f"https://returns.anycompany-robotics.com/label/{operation['token']}",
+        "refund_amount": float(amount),
+        "message": f"Return label generated for ${amount:.2f}. This demo does not issue a refund.",
+    })
+
+
+def existing_result(order_id, operation):
+    if operation.get("status") == "COMPLETED":
+        return label_result(order_id, operation)
+    raise RequestError(409, "A return label is pending. Contact support before retrying this return.")
+
+
+def reserve(order_id, order, operation):
+    # Compare the fields we validated in the same atomic update as the reservation.
+    # A changed owner, price, status, date, or competing request must not slip through.
+    condition = Attr("return_label").not_exists()
+    for field in ("customer_id", "total", "status", "order_date", "purchaseDate", "orderDate"):
+        condition &= Attr(field).eq(order[field]) if field in order else Attr(field).not_exists()
+    orders_table.update_item(
+        Key={"orderId": order_id},
+        UpdateExpression="SET #operation = :operation",
+        ExpressionAttributeNames={"#operation": "return_label"},
+        ExpressionAttributeValues={":operation": operation},
+        ConditionExpression=condition,
+    )
+
+
+def write_label(order_id, operation):
+    with tempfile.TemporaryDirectory(prefix="return-label-") as directory:
+        filepath = str(Path(directory) / "label.pdf")
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=12)
+        for line in (
+            "Demo Return Shipping Label", f"Order ID: {order_id}",
+            f"Return Code: {operation['token']}",
+            f"Order Amount: ${operation['amount']:.2f}",
+            "To: AnyCompany Robotics Returns Dept",
+            "123 Robot Way, Seattle WA 98101",
+        ):
+            pdf.cell(0, 10, text=line, new_x="LMARGIN", new_y="NEXT")
+        pdf.output(filepath)
+        s3.upload_file(filepath, BUCKET_NAME, operation["object_key"],
+                       ExtraArgs={"ContentType": "application/pdf"})
 
 
 def lambda_handler(event, context):
     try:
-        order_id = event.get("orderId")
-        amount = event.get("amount")
-        customer_id = event.get("_authenticated_customer_id", "")
-
-        if not order_id:
-            return _error(400, "orderId is required.")
-        if amount is None:
-            return _error(400, "amount is required.")
-
-        amount = float(amount)
-
-        # Look up the order to verify ownership and amount
-        try:
-            resp = orders_table.get_item(Key={"orderId": int(order_id)})
-        except Exception:
-            return _error(404, f"Order {order_id} not found.")
-
-        if "Item" not in resp:
-            return _error(404, f"Order {order_id} not found.")
-
-        order = resp["Item"]
-
-        # Ownership check
-        if customer_id and order.get("customer_id"):
-            if str(order["customer_id"]) != str(customer_id):
-                return _error(403, "You do not have access to this order.")
-
-        # Amount verification — must match the actual order total
-        actual_total = float(order.get("total", 0))
-        if abs(amount - actual_total) > 0.01:
-            return _error(400, f"Amount ${amount:.2f} does not match order total of ${actual_total:.2f}.")
-
-        # Generate the return label PDF
-        label_token = f"RET-{uuid.uuid4().hex[:6].upper()}"
-        filename = f"return-labels/{label_token}.pdf"
-        filepath = f"/tmp/{label_token}.pdf"
-
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("Arial", size=12)
-        pdf.cell(200, 10, txt="Return Shipping Label", ln=True, align="C")
-        pdf.ln(10)
-        pdf.cell(200, 10, txt=f"Order ID: {order_id}", ln=True)
-        pdf.cell(200, 10, txt=f"Return Code: {label_token}", ln=True)
-        pdf.cell(200, 10, txt=f"Refund Amount: ${actual_total:.2f} (processed on receipt)", ln=True)
-        pdf.cell(200, 10, txt="To: AnyCompany Robotics Returns Dept", ln=True)
-        pdf.cell(200, 10, txt="123 Robot Way, Seattle WA 98101", ln=True)
-        pdf.output(filepath)
-
-        s3.upload_file(filepath, BUCKET_NAME, filename, ExtraArgs={"ContentType": "application/pdf"})
-
-        return {
-            "statusCode": 200,
-            "body": json.dumps({
-                "orderId": order_id,
-                "return_label_url": f"https://returns.anycompany-robotics.com/label/{label_token}",
-                "refund_amount": actual_total,
-                "message": f"Return label generated. Your refund of ${actual_total:.2f} will be processed automatically when we receive the item.",
-            }),
+        customer_id = customer_identity(event)
+        order_id = order_identifier(event.get("orderId"))
+        amount = money(event.get("amount"))
+        order = owned_order(orders_table, order_id, customer_id)
+        actual_total = money(order.get("total"))
+        if amount != actual_total:
+            raise RequestError(400, "Amount must exactly match the order total.")
+        if actual_total >= 500:
+            raise RequestError(403, "Orders of $500 or more require human review.")
+        # A completed operation can be retrieved after its original eligibility
+        # window closes. This only returns the same artifact, never issues another.
+        if "return_label" in order:
+            return existing_result(order_id, order["return_label"])
+        eligibility = return_eligibility(order)
+        if not eligibility["eligible"]:
+            raise RequestError(403, eligibility["reason"])
+        token = f"RET-{uuid.uuid4().hex.upper()}"
+        operation = {
+            "status": "PENDING", "token": token, "amount": actual_total,
+            "object_key": f"return-labels/{token}.pdf",
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
-    except Exception as e:
-        return _error(500, f"Unexpected error: {str(e)}")
-
-
-def _error(code, msg):
-    return {"statusCode": code, "body": json.dumps({"error": msg})}
+        try:
+            reserve(order_id, order, operation)
+        except orders_table.meta.client.exceptions.ConditionalCheckFailedException:
+            # A competing caller may have completed already. Recheck ownership
+            # and amount before returning its result; otherwise ask for a retry.
+            latest = owned_order(orders_table, order_id, customer_id)
+            if money(latest.get("total")) == actual_total and "return_label" in latest:
+                return existing_result(order_id, latest["return_label"])
+            raise RequestError(409, "Order changed. Check return eligibility again.") from None
+        # Never release a reservation on an ambiguous S3 or DynamoDB failure.
+        # An operator reconciles PENDING operations using the recorded object key.
+        write_label(order_id, operation)
+        orders_table.update_item(
+            Key={"orderId": order_id},
+            UpdateExpression="SET #operation.#state = :complete",
+            ExpressionAttributeNames={"#operation": "return_label", "#state": "status"},
+            ExpressionAttributeValues={":complete": "COMPLETED"},
+            ConditionExpression=Attr("return_label.token").eq(token)
+                & Attr("return_label.status").eq("PENDING"),
+        )
+        operation["status"] = "COMPLETED"
+        return label_result(order_id, operation)
+    except Exception as exc:
+        return failure(exc)
