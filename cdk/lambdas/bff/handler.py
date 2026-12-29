@@ -79,7 +79,10 @@ def lambda_handler(event, context):
             response_body = stream.read().decode("utf-8")
         finally:
             stream.close()
-        agent_response = json.loads(response_body).get("response", response_body)
+        payload = json.loads(response_body)
+        if not isinstance(payload, dict) or not isinstance(payload.get("response"), str):
+            raise ValueError("Unexpected runtime response")
+        agent_response = payload["response"]
         return _response(200, {"response": agent_response})
     except Exception as exc:
         logger.error("Runtime invocation failed: %s", type(exc).__name__)

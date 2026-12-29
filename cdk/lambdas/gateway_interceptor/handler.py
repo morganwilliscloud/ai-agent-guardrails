@@ -30,12 +30,13 @@ def lambda_handler(event, context):
     body = copy.deepcopy(request.get("body", {}))
     if not isinstance(body, dict):
         return deny({})
-    if body.get("method") == "tools/call":
-        params = body.get("params")
-        if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
-            return deny(body)
-        arguments = params.setdefault("arguments", {})
+    params = body.get("params")
+    arguments = params.get("arguments", {}) if isinstance(params, dict) else None
+    if isinstance(arguments, dict):
         arguments.pop("_authenticated_customer_id", None)
+    if body.get("method") == "tools/call":
+        if not isinstance(arguments, dict):
+            return deny(body)
         headers = {k.lower(): v for k, v in (request.get("headers") or {}).items()}
         auth = headers.get("authorization", "")
         try:
@@ -53,6 +54,7 @@ def lambda_handler(event, context):
         except (ValueError, TypeError, AttributeError, binascii.Error):
             return deny(body)
         arguments["_authenticated_customer_id"] = customer_id
+        params["arguments"] = arguments
     return {
         "interceptorOutputVersion": "1.0",
         "mcp": {"transformedGatewayRequest": {"body": body}},

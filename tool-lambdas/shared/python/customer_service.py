@@ -65,7 +65,6 @@ def owned_order(table, order_id, customer_id):
 
 
 def return_eligibility(order, now=None):
-    now = now or datetime.now(timezone.utc)
     raw = order.get("order_date") or order.get("purchaseDate") or order.get("orderDate")
     result = {"eligible": False, "reason": "Order date is missing or invalid.", "order_date": ""}
     if not isinstance(raw, str):
@@ -77,10 +76,13 @@ def return_eligibility(order, now=None):
     except ValueError:
         return result
     result["order_date"] = purchased.date().isoformat()
-    age = now - purchased
     if str(order.get("status", "")).lower() in {"returned", "cancelled", "canceled"}:
         result["reason"] = "Order has already been returned or cancelled."
-    elif age < timedelta(0):
+        return result
+    if now is None:
+        now = datetime.now(timezone.utc)
+    age = now - purchased
+    if age < timedelta(0):
         result["reason"] = "Order date is in the future."
     elif age > timedelta(days=30):
         result["reason"] = "Order is outside the 30-day return window."

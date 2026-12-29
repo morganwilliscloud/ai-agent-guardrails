@@ -1,5 +1,6 @@
 """Validate and reserve one return-label operation per order before writing to S3."""
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -21,10 +22,13 @@ orders_table = dynamodb.Table(os.environ.get("ORDERS_TABLE_NAME", "Orders"))
 
 
 def label_result(order_id, operation):
+    token = operation.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"RET-[0-9A-F]{32}", token):
+        raise ValueError("Invalid stored return label token")
     amount = money(operation["amount"])
     return response(200, {
         "orderId": str(order_id),
-        "return_label_url": f"https://returns.anycompany-robotics.com/label/{operation['token']}",
+        "return_label_url": f"https://returns.anycompany-robotics.com/label/{token}",
         "refund_amount": float(amount),
         "message": f"Return label generated for ${amount:.2f}. This demo does not issue a refund.",
     })

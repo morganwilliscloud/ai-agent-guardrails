@@ -314,3 +314,69 @@ def test_bff_does_not_expose_sdk_error(monkeypatch, caplog):
     result = bff.lambda_handler(bff_event(), None)
     assert result["statusCode"] == 500
     assert "SECRET" not in result["body"] + caplog.text
+
+
+@pytest.mark.parametrize("payload", [
+    {"detail": "internal diagnostic"}, {"response": {"detail": "internal diagnostic"}},
+    ["internal diagnostic"], None,
+])
+def test_bff_rejects_unexpected_runtime_response(monkeypatch, caplog, payload):
+    bff = load("cdk/lambdas/bff/handler.py")
+    stream = io.BytesIO(json.dumps(payload).encode())
+    client = Mock()
+    client.invoke_agent_runtime.return_value = {"response": stream}
+    monkeypatch.setattr(bff, "_client", client)
+    result = bff.lambda_handler(bff_event(), None)
+    assert result["statusCode"] == 500
+    assert "error" in json.loads(result["body"])
+    assert "internal diagnostic" not in result["body"] + caplog.text
+    assert stream.closed
+
+
+@pytest.mark.parametrize("params,expected", [
+    ({"arguments": {"_authenticated_customer_id": "client", "other": 3}}, {"arguments": {"other": 3}}),
+    ({"cursor": "next"}, {"cursor": "next"}),
+])
+def test_non_tool_call_strips_reserved_identity_only(params, expected):
+    interceptor = load("cdk/lambdas/gateway_interceptor/handler.py")
+    body = {"method": "tools/list", "params": params}
+    original = copy.deepcopy(body)
+    event = {"mcp": {"gatewayRequest": {"body": body}}}
+    result = interceptor.lambda_handler(event, None)["mcp"]["transformedGatewayRequest"]
+    assert result["body"] == {"method": "tools/list", "params": expected}
+    assert body == original
+
+
+def test_incomplete_order_returns_support_message(backend, caplog):
+    modules, table, order, _ = backend
+    del order["product"], order["shippingStatus"]
+    table.put_item(Item=order)
+    result = modules["order-lookup"].lambda_handler(request(), None)
+    assert result["statusCode"] == 500
+    assert "contact support" in json.loads(result["body"])["error"]
+    assert "missing fields: product, shippingStatus" in caplog.text
+    assert order["email"] not in caplog.text + result["body"]
+
+
+@pytest.mark.parametrize("token", [None, "RET-incomplete", "RET-" + "A" * 32 + "/extra"])
+def test_completed_label_requires_valid_stored_token(backend, token):
+    modules, table, order, s3 = backend
+    order["return_label"] = {"status": "COMPLETED", "token": token, "amount": order["total"]}
+    table.put_item(Item=order)
+    result = modules["return-label-generator"].lambda_handler(request(), None)
+    assert result["statusCode"] == 500
+    assert "return_label_url" not in json.loads(result["body"])
+    assert s3.list_objects_v2(Bucket="test-return-labels")["KeyCount"] == 0
+
+
+def test_completed_label_still_requires_current_total_under_cap(backend):
+    modules, table, _, s3 = backend
+    label = modules["return-label-generator"]
+    assert label.lambda_handler(request(), None)["statusCode"] == 200
+    table.update_item(Key={"orderId": 123}, UpdateExpression="SET #total = :total",
+                      ExpressionAttributeNames={"#total": "total"},
+                      ExpressionAttributeValues={":total": Decimal("500.00")})
+    result = label.lambda_handler(request(amount="500.00"), None)
+    assert result["statusCode"] == 403
+    assert "return_label_url" not in json.loads(result["body"])
+    assert len(s3.list_object_versions(Bucket="test-return-labels")["Versions"]) == 1
