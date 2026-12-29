@@ -1,0 +1,3 @@
+pytest==9.2.0
+moto[dynamodb,s3]==5.1.18
+fpdf2==2.8.5

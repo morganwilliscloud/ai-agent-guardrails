@@ -188,11 +188,7 @@ def run_turn(payload, context):
                 raise RuntimeError("Box turn timed out") from None
         if process.returncode:
             # Keep credentials and customer content out of normal CloudWatch logs.
-            diagnostic = (private / "stderr").read_text()
-            for secret in (token, credentials.access_key, credentials.secret_key, credentials.token):
-                if secret:
-                    diagnostic = diagnostic.replace(secret, "[REDACTED]")
-            logger.error("Box exited %s: %s", process.returncode, diagnostic[-4000:])
+            logger.error("Box exited with status %s", process.returncode)
             raise RuntimeError("Box turn failed")
         response = json.loads((scratch / "response.json").read_text())
         if not isinstance(response.get("response"), str):
@@ -208,8 +204,8 @@ def invoke(payload, context: RequestContext = None):
     with RUN_LOCK:
         try:
             return run_turn(payload, context)
-        except Exception:
-            logger.exception("Contained agent invocation failed")
+        except Exception as exc:
+            logger.error("Contained agent invocation failed: %s", type(exc).__name__)
             # Fail closed: never retry by running the agent outside Box.
             return {"response": "I encountered an error. Please try again."}
 

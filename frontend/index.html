@@ -84,7 +84,8 @@
       document.getElementById('sendBtn').disabled=true;
       document.getElementById('messageInput').disabled=true;
       try{
-        const sessionId=sessionStorage.getItem('sid')||'default';
+        const sessionId=sessionStorage.getItem('sid')||crypto.randomUUID();
+        sessionStorage.setItem('sid',sessionId);
         const r=await fetch(CONFIG.apiEndpoint,{
           method:'POST',
           headers:{
